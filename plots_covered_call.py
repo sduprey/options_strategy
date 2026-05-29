@@ -1,0 +1,176 @@
+"""Diagnostic plots for a single covered-call backtest run.
+
+Produces a multi-panel figure (results/diagnostics_<freq>d_<delta>.png) and a
+calendar-style monthly-returns heatmap.
+"""
+from __future__ import annotations
+
+import datetime as dt
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from backtest_covered_call import BacktestConfig, BacktestResult, run_backtest
+from data import load_dataset
+
+OUT = Path(__file__).parent / "results"
+OUT.mkdir(exist_ok=True)
+
+
+def _drawdown(equity: pd.Series) -> pd.Series:
+    return equity / equity.cummax() - 1
+
+
+def _rolling_sharpe(equity: pd.Series, window_days: int = 90) -> pd.Series:
+    rets = equity.pct_change()
+    mean = rets.rolling(window_days).mean()
+    std = rets.rolling(window_days).std()
+    return (mean / std) * np.sqrt(365)
+
+
+def _monthly_returns(equity: pd.Series) -> pd.DataFrame:
+    monthly = equity.resample("M").last().pct_change().dropna()
+    df = pd.DataFrame({"year": monthly.index.year, "month": monthly.index.month, "ret": monthly.values})
+    return df.pivot(index="year", columns="month", values="ret")
+
+
+def diagnostics(result: BacktestResult, tag: str) -> None:
+    eq = result.equity
+    spot = result.spot
+    cfg = result.config
+    m = result.metrics
+
+    fig = plt.figure(figsize=(15, 11))
+    gs = fig.add_gridspec(3, 3, hspace=0.45, wspace=0.3)
+
+    # 1. Equity curves (log)
+    ax = fig.add_subplot(gs[0, :2])
+    ax.plot(eq.index, eq.values, label=f"Strategy (Δ={cfg.target_delta:.2f}, {cfg.freq_days}d)",
+            color="C0", linewidth=1.5)
+    ax.plot(spot.index, spot.values, label="BTC spot HODL", color="black", linestyle="--", linewidth=1.2)
+    ax.set_yscale("log")
+    ax.set_title("Equity curves (log scale, NAV start = 1.0)")
+    ax.legend(loc="upper left")
+    ax.grid(True, which="both", alpha=0.3)
+
+    # 2. Summary box
+    ax = fig.add_subplot(gs[0, 2])
+    ax.axis("off")
+    txt = (
+        f"Period: {eq.index[0].date()} → {eq.index[-1].date()}\n"
+        f"Years:  {m['years']:.2f}\n\n"
+        f"{'':<10}{'Strategy':>11}{'Spot':>10}\n"
+        f"{'Total':<10}{m['total_return']*100:>10.1f}%{m['spot_total_return']*100:>9.1f}%\n"
+        f"{'CAGR':<10}{m['cagr']*100:>10.2f}%{m['spot_cagr']*100:>9.2f}%\n"
+        f"{'Vol':<10}{m['vol_annual']*100:>10.1f}%{m['spot_vol_annual']*100:>9.1f}%\n"
+        f"{'Sharpe':<10}{m['sharpe']:>11.2f}{m['spot_sharpe']:>10.2f}\n"
+        f"{'MaxDD':<10}{m['max_dd']*100:>10.1f}%{m['spot_max_dd']*100:>9.1f}%\n\n"
+        f"Trades:           {len(result.trades)}\n"
+        f"Avg premium:      {result.trades['premium_pct_of_spot'].mean():.2f}% of spot\n"
+        f"Avg OTM:          {result.trades['moneyness_otm_pct'].mean():+.2f}%\n"
+        f"Assignment rate:  {result.trades['assigned'].mean()*100:.1f}%"
+    )
+    ax.text(0.0, 1.0, txt, family="monospace", fontsize=10, va="top")
+
+    # 3. Drawdown
+    ax = fig.add_subplot(gs[1, :2])
+    dd_strat = _drawdown(eq)
+    dd_spot = _drawdown(spot)
+    ax.fill_between(dd_strat.index, dd_strat.values, 0, color="C0", alpha=0.4, label="Strategy")
+    ax.plot(dd_spot.index, dd_spot.values, color="black", linestyle="--", linewidth=1.0, label="Spot")
+    ax.set_title("Drawdown")
+    ax.set_ylabel("drawdown")
+    ax.yaxis.set_major_formatter(plt.matplotlib.ticker.PercentFormatter(1.0))
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
+    # 4. Rolling Sharpe
+    ax = fig.add_subplot(gs[1, 2])
+    rs_strat = _rolling_sharpe(eq, 90)
+    rs_spot = _rolling_sharpe(spot, 90)
+    ax.plot(rs_strat.index, rs_strat.values, color="C0", label="Strategy", linewidth=1.2)
+    ax.plot(rs_spot.index, rs_spot.values, color="black", linestyle="--", label="Spot", linewidth=1.0)
+    ax.axhline(0, color="grey", linewidth=0.5)
+    ax.set_title("90-day rolling Sharpe")
+    ax.legend(fontsize=8)
+    ax.grid(True, alpha=0.3)
+
+    # 5. Premium captured per roll (% of spot at sale)
+    ax = fig.add_subplot(gs[2, 0])
+    ax.scatter(result.trades["entry_date"], result.trades["premium_pct_of_spot"],
+               s=10, alpha=0.6, color="C2")
+    ax.set_title("Premium received per roll (% of spot)")
+    ax.set_ylabel("%")
+    ax.grid(True, alpha=0.3)
+
+    # 6. IV (DVOL) at entry
+    ax = fig.add_subplot(gs[2, 1])
+    ax.plot(result.trades["entry_date"], result.trades["iv"] * 100, color="C3", linewidth=1.0)
+    ax.set_title("DVOL at entry")
+    ax.set_ylabel("annualized IV (%)")
+    ax.grid(True, alpha=0.3)
+
+    # 7. Distribution of per-roll PnL
+    ax = fig.add_subplot(gs[2, 2])
+    pnl = result.trades["pnl_per_btc"].dropna() / result.trades["entry_spot"]
+    ax.hist(pnl * 100, bins=40, color="C4", edgecolor="white")
+    ax.axvline(0, color="black", linewidth=0.7)
+    ax.set_title(f"Per-roll PnL (% of entry spot)\nmean={pnl.mean()*100:+.2f}% median={pnl.median()*100:+.2f}%")
+    ax.set_xlabel("%")
+
+    fig.suptitle(f"Covered-call diagnostics — {cfg.freq_days}d roll, Δ={cfg.target_delta:.2f}",
+                 fontsize=13, y=0.995)
+    out_path = OUT / f"diagnostics_{tag}.png"
+    fig.savefig(out_path, dpi=130, bbox_inches="tight")
+    print(f"  -> {out_path}")
+    plt.close(fig)
+
+
+def monthly_heatmap(result: BacktestResult, tag: str) -> None:
+    months = _monthly_returns(result.equity)
+    spot_months = _monthly_returns(result.spot)
+
+    fig, axes = plt.subplots(2, 1, figsize=(11, 7))
+    for ax, df, title in zip(axes, [months, spot_months], ["Strategy", "BTC spot"]):
+        vmax = max(abs(df.values.min()), abs(df.values.max()))
+        im = ax.imshow(df.values, aspect="auto", cmap="RdYlGn", vmin=-vmax, vmax=vmax)
+        ax.set_xticks(range(df.shape[1]))
+        ax.set_xticklabels([dt.date(2000, m, 1).strftime("%b") for m in df.columns])
+        ax.set_yticks(range(df.shape[0]))
+        ax.set_yticklabels(df.index)
+        ax.set_title(f"{title} — monthly returns")
+        for i in range(df.shape[0]):
+            for j in range(df.shape[1]):
+                v = df.iat[i, j]
+                if pd.notna(v):
+                    ax.text(j, i, f"{v*100:+.1f}", ha="center", va="center", fontsize=7)
+        plt.colorbar(im, ax=ax, fraction=0.025, format=plt.matplotlib.ticker.PercentFormatter(1.0))
+    fig.tight_layout()
+    out_path = OUT / f"monthly_{tag}.png"
+    fig.savefig(out_path, dpi=130)
+    print(f"  -> {out_path}")
+    plt.close(fig)
+
+
+def main():
+    df = load_dataset(dt.date(2021, 3, 24), dt.date.today())
+    print(f"Loaded {len(df)} days, {df.index[0].date()} -> {df.index[-1].date()}\n")
+
+    configs = [
+        ("3d_delta50",  BacktestConfig(freq_days=3,  target_delta=0.50)),  # best Sharpe from sweep
+        ("7d_delta25",  BacktestConfig(freq_days=7,  target_delta=0.25)),  # textbook config
+        ("7d_delta40",  BacktestConfig(freq_days=7,  target_delta=0.40)),  # high-income weekly
+        ("30d_delta25", BacktestConfig(freq_days=30, target_delta=0.25)),  # monthly classic
+    ]
+
+    for tag, cfg in configs:
+        print(f"Running {tag} (freq={cfg.freq_days}d, Δ={cfg.target_delta})")
+        result = run_backtest(df, cfg)
+        diagnostics(result, tag)
+        monthly_heatmap(result, tag)
+
+
+if __name__ == "__main__":
+    main()
